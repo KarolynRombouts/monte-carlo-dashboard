@@ -1,0 +1,664 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Monte Carlo Dashboard — Karolyn's Platinum Solar Solutions</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #FFE4E9; -webkit-text-size-adjust: 100%; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+  * { box-sizing: border-box; }
+  input[type=range] { accent-color: #C71585; width: 100%; }
+  /* Larger touch target on mobile */
+  @media (max-width: 768px) {
+    input[type=range] { height: 28px; }
+    button { -webkit-tap-highlight-color: transparent; }
+  }
+  button:hover { filter: brightness(1.05); }
+  .pct-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+</style>
+<!-- React + Recharts + Babel (CDN) -->
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/prop-types@15.8.1/prop-types.min.js"></script>
+<script crossorigin src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useMemo, useEffect } = React;
+
+// --- Responsive hook ---
+function useMediaQuery(query) {
+  const get = () => typeof window !== "undefined" && window.matchMedia(query).matches;
+  const [matches, setMatches] = useState(get);
+  useEffect(() => {
+    const mql = window.matchMedia(query);
+    const handler = (e) => setMatches(e.matches);
+    if (mql.addEventListener) mql.addEventListener("change", handler);
+    else mql.addListener(handler);
+    setMatches(mql.matches);
+    return () => {
+      if (mql.removeEventListener) mql.removeEventListener("change", handler);
+      else mql.removeListener(handler);
+    };
+  }, [query]);
+  return matches;
+}
+const {
+  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer,
+  ReferenceLine, CartesianGrid, Cell
+} = Recharts;
+
+// --- Color Palette: Light Pink & Dark Pink ---
+const COLORS = {
+  darkPink: "#C71585",
+  mediumPink: "#DB7093",
+  brightPink: "#FF1493",
+  lightPink: "#FFB6C1",
+  paleLightPink: "#FFE4E9",
+  paperPink: "#FFF5F7",
+  textDark: "#4A1F37",
+  textMuted: "#7A4660",
+  profitGreen: "#2E8B57",
+  lossRed: "#B22222",
+  border: "#F4C2D2",
+};
+
+// --- Normal distribution sampler (Box–Muller) ---
+function randomNormal(mean, sd) {
+  let u1 = 0, u2 = 0;
+  while (u1 === 0) u1 = Math.random();
+  while (u2 === 0) u2 = Math.random();
+  const z = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+  return mean + z * sd;
+}
+
+// --- Statistics helpers ---
+function quantile(sortedArr, q) {
+  const pos = (sortedArr.length - 1) * q;
+  const base = Math.floor(pos);
+  const rest = pos - base;
+  if (sortedArr[base + 1] !== undefined) {
+    return sortedArr[base] + rest * (sortedArr[base + 1] - sortedArr[base]);
+  }
+  return sortedArr[base];
+}
+
+function computeStats(values) {
+  const n = values.length;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mean = values.reduce((s, v) => s + v, 0) / n;
+  const median = quantile(sorted, 0.5);
+  const variance = values.reduce((s, v) => s + (v - mean) ** 2, 0) / (n - 1);
+  const sd = Math.sqrt(variance);
+  const q1 = quantile(sorted, 0.25);
+  const q3 = quantile(sorted, 0.75);
+  const iqr = q3 - q1;
+  const m3 = values.reduce((s, v) => s + (v - mean) ** 3, 0) / n;
+  const skewness = sd > 0 ? m3 / sd ** 3 : 0;
+  const probProfit = (values.filter((v) => v > 0).length / n) * 100;
+  return { mean, median, sd, iqr, skewness, probProfit, q1, q3, sorted };
+}
+
+function fmtCurrency(v) {
+  if (v === undefined || v === null || Number.isNaN(v)) return "—";
+  const sign = v < 0 ? "-" : "";
+  const abs = Math.abs(v);
+  return `${sign}$${abs.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+}
+
+function fmtNumber(v, digits = 2) {
+  if (v === undefined || v === null || Number.isNaN(v)) return "—";
+  return v.toLocaleString(undefined, {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
+function runSimulation({
+  installMean, installSd,
+  revenueMean, revenueSd,
+  overheadMean, overheadSd,
+  varCostMean, varCostSd,
+  iterations = 1000,
+}) {
+  const profits = new Array(iterations);
+  for (let i = 0; i < iterations; i++) {
+    const installs = Math.max(0, randomNormal(installMean, installSd));
+    const revenuePer = Math.max(0, randomNormal(revenueMean, revenueSd));
+    const varCost = Math.max(0, randomNormal(varCostMean, varCostSd));
+    const overhead = Math.max(0, randomNormal(overheadMean, overheadSd));
+    profits[i] = installs * revenuePer - installs * varCost - overhead;
+  }
+  return profits;
+}
+
+function buildHistogram(values, binCount) {
+  if (!values || values.length === 0) return [];
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  if (min === max) {
+    return [{ binStart: min, binEnd: max, mid: min, count: values.length }];
+  }
+  const binWidth = (max - min) / binCount;
+  const bins = Array.from({ length: binCount }, (_, i) => {
+    const start = min + i * binWidth;
+    const end = start + binWidth;
+    return { binStart: start, binEnd: end, mid: (start + end) / 2, count: 0 };
+  });
+  for (const v of values) {
+    let idx = Math.floor((v - min) / binWidth);
+    if (idx >= binCount) idx = binCount - 1;
+    if (idx < 0) idx = 0;
+    bins[idx].count += 1;
+  }
+  return bins;
+}
+
+function StatCard({ label, value, accent }) {
+  return (
+    <div style={{
+      background: COLORS.paperPink,
+      border: `1px solid ${COLORS.border}`,
+      borderRadius: 12,
+      padding: "14px 16px",
+      boxShadow: "0 1px 2px rgba(199, 21, 133, 0.06)",
+      display: "flex", flexDirection: "column", gap: 4,
+    }}>
+      <div style={{
+        fontSize: 12, fontWeight: 600, letterSpacing: 0.6,
+        textTransform: "uppercase", color: COLORS.textMuted,
+      }}>{label}</div>
+      <div style={{
+        fontSize: 22, fontWeight: 700,
+        color: accent || COLORS.darkPink,
+      }}>{value}</div>
+    </div>
+  );
+}
+
+function SliderRow({ label, value, min, max, step, onChange, format }) {
+  return (
+    <div style={{ marginBottom: 18 }}>
+      <div style={{
+        display: "flex", justifyContent: "space-between",
+        alignItems: "baseline", marginBottom: 6,
+      }}>
+        <label style={{ fontSize: 13, fontWeight: 600, color: COLORS.textDark }}>
+          {label}
+        </label>
+        <span style={{
+          fontSize: 13, fontWeight: 700, color: COLORS.darkPink,
+          background: COLORS.paleLightPink,
+          padding: "2px 10px", borderRadius: 999,
+        }}>
+          {format ? format(value) : value}
+        </span>
+      </div>
+      <input
+        type="range" min={min} max={max} step={step} value={value}
+        onChange={(e) => onChange(parseFloat(e.target.value))}
+        style={{ width: "100%" }}
+      />
+      <div style={{
+        display: "flex", justifyContent: "space-between",
+        fontSize: 11, color: COLORS.textMuted, marginTop: 2,
+      }}>
+        <span>{format ? format(min) : min}</span>
+        <span>{format ? format(max) : max}</span>
+      </div>
+    </div>
+  );
+}
+
+function MonteCarloDashboard() {
+  const isMobile = useMediaQuery("(max-width: 768px)");
+  const isNarrow = useMediaQuery("(max-width: 480px)");
+
+  const [installMean, setInstallMean] = useState(120);
+  const [revenueMean, setRevenueMean] = useState(18500);
+  const [overheadMean, setOverheadMean] = useState(285000);
+
+  const installSd = 25;
+  const revenueSd = 2200;
+  const overheadSd = 35000;
+  const varCostMean = 10300;
+  const varCostSd = 1500;
+
+  const [binCount, setBinCount] = useState(30);
+
+  const [profits, setProfits] = useState(() =>
+    runSimulation({
+      installMean: 120, installSd: 25,
+      revenueMean: 18500, revenueSd: 2200,
+      overheadMean: 285000, overheadSd: 35000,
+      varCostMean: 10300, varCostSd: 1500,
+      iterations: 1000,
+    })
+  );
+
+  const handleRun = () => {
+    const next = runSimulation({
+      installMean, installSd,
+      revenueMean, revenueSd,
+      overheadMean, overheadSd,
+      varCostMean, varCostSd,
+      iterations: 1000,
+    });
+    setProfits(next);
+  };
+
+  const stats = useMemo(() => computeStats(profits), [profits]);
+  const histogramData = useMemo(
+    () => buildHistogram(profits, binCount),
+    [profits, binCount]
+  );
+  const percentiles = useMemo(() => {
+    const s = stats.sorted;
+    return [
+      { label: "5th",  desc: "Worst-case (only 5% of outcomes are worse)",     value: quantile(s, 0.05) },
+      { label: "25th", desc: "Lower quartile (Q1)",                            value: quantile(s, 0.25) },
+      { label: "50th", desc: "Median outcome",                                 value: quantile(s, 0.50) },
+      { label: "75th", desc: "Upper quartile (Q3)",                            value: quantile(s, 0.75) },
+      { label: "95th", desc: "Best-case (only 5% of outcomes are better)",     value: quantile(s, 0.95) },
+    ];
+  }, [stats]);
+
+  return (
+    <div style={{
+      background: `linear-gradient(135deg, ${COLORS.paleLightPink} 0%, #FFFFFF 100%)`,
+      minHeight: "100vh", padding: isNarrow ? 12 : isMobile ? 16 : 24,
+      color: COLORS.textDark,
+    }}>
+      {/* Header */}
+      <div style={{
+        background: `linear-gradient(135deg, ${COLORS.darkPink}, ${COLORS.brightPink})`,
+        borderRadius: 16,
+        padding: isMobile ? "16px 18px" : "22px 28px",
+        color: "#fff",
+        marginBottom: isMobile ? 16 : 22,
+        boxShadow: "0 4px 14px rgba(199, 21, 133, 0.25)",
+      }}>
+        <div style={{
+          fontSize: isMobile ? 11 : 13,
+          opacity: 0.9, letterSpacing: 1,
+        }}>
+          MONTE CARLO SIMULATION DASHBOARD
+        </div>
+        <div style={{
+          fontSize: isNarrow ? 20 : isMobile ? 23 : 28,
+          fontWeight: 800, marginTop: 4, lineHeight: 1.2,
+        }}>
+          Karolyn's Platinum Solar Solutions
+        </div>
+        <div style={{
+          fontSize: isMobile ? 12 : 14,
+          opacity: 0.95, marginTop: 6,
+        }}>
+          Profit risk analysis · 1,000 iterations · Normal distributions
+        </div>
+      </div>
+
+      <div style={{
+        display: "grid",
+        gridTemplateColumns: isMobile ? "1fr" : "320px 1fr",
+        gap: isMobile ? 16 : 22, alignItems: "start",
+      }}>
+        {/* Controls */}
+        <div style={{
+          background: "#fff", border: `1px solid ${COLORS.border}`,
+          borderRadius: 16, padding: isMobile ? 16 : 20,
+          boxShadow: "0 2px 8px rgba(199, 21, 133, 0.08)",
+        }}>
+          <h3 style={{
+            margin: 0, marginBottom: 16, fontSize: 16, color: COLORS.darkPink,
+            borderBottom: `2px solid ${COLORS.lightPink}`, paddingBottom: 8,
+          }}>Simulation Parameters</h3>
+
+          <SliderRow
+            label="Installations (mean)"
+            value={installMean} min={20} max={300} step={1}
+            onChange={setInstallMean}
+            format={(v) => `${v} units`}
+          />
+          <SliderRow
+            label="Revenue per Installation (mean)"
+            value={revenueMean} min={5000} max={40000} step={100}
+            onChange={setRevenueMean}
+            format={fmtCurrency}
+          />
+          <SliderRow
+            label="Fixed Overhead (mean)"
+            value={overheadMean} min={50000} max={750000} step={1000}
+            onChange={setOverheadMean}
+            format={fmtCurrency}
+          />
+
+          <div style={{
+            fontSize: 11, color: COLORS.textMuted,
+            background: COLORS.paleLightPink,
+            padding: "10px 12px", borderRadius: 8,
+            marginBottom: 16, lineHeight: 1.5,
+          }}>
+            <strong style={{ color: COLORS.darkPink }}>Fixed inputs:</strong><br/>
+            Installations SD: {installSd}<br/>
+            Revenue SD: {fmtCurrency(revenueSd)}<br/>
+            Overhead SD: {fmtCurrency(overheadSd)}<br/>
+            Variable cost / install: {fmtCurrency(varCostMean)} (SD {fmtCurrency(varCostSd)})
+          </div>
+
+          <button
+            onClick={handleRun}
+            style={{
+              width: "100%",
+              background: `linear-gradient(135deg, ${COLORS.darkPink}, ${COLORS.brightPink})`,
+              color: "#fff", border: "none", borderRadius: 10,
+              padding: "12px 16px", fontSize: 15, fontWeight: 700,
+              letterSpacing: 0.4, cursor: "pointer",
+              boxShadow: "0 3px 10px rgba(255, 20, 147, 0.3)",
+            }}
+          >
+            Run Simulation (1,000 iterations)
+          </button>
+
+          <h3 style={{
+            marginTop: 24, marginBottom: 12, fontSize: 16,
+            color: COLORS.darkPink,
+            borderBottom: `2px solid ${COLORS.lightPink}`, paddingBottom: 8,
+          }}>Histogram Settings</h3>
+          <SliderRow
+            label="Number of bins"
+            value={binCount} min={5} max={80} step={1}
+            onChange={setBinCount}
+            format={(v) => `${v} bins`}
+          />
+        </div>
+
+        {/* Charts and Stats */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
+          <div style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(155px, 1fr))",
+            gap: 12,
+          }}>
+            <StatCard label="Mean Profit" value={fmtCurrency(stats.mean)} />
+            <StatCard label="Median Profit" value={fmtCurrency(stats.median)} />
+            <StatCard label="Standard Deviation" value={fmtCurrency(stats.sd)} />
+            <StatCard label="IQR" value={fmtCurrency(stats.iqr)} />
+            <StatCard label="Skewness" value={fmtNumber(stats.skewness, 3)} />
+            <StatCard
+              label="Probability of Profit"
+              value={`${fmtNumber(stats.probProfit, 1)}%`}
+              accent={stats.probProfit >= 50 ? COLORS.profitGreen : COLORS.lossRed}
+            />
+          </div>
+
+          <div style={{
+            background: "#fff", border: `1px solid ${COLORS.border}`,
+            borderRadius: 16, padding: isMobile ? 14 : 20,
+            boxShadow: "0 2px 8px rgba(199, 21, 133, 0.08)",
+          }}>
+            <div style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 8,
+              justifyContent: "space-between",
+              alignItems: "center", marginBottom: 12,
+            }}>
+              <h3 style={{ margin: 0, fontSize: 16, color: COLORS.darkPink }}>
+                Profit Distribution
+              </h3>
+              <div style={{ fontSize: isMobile ? 11 : 12, color: COLORS.textMuted }}>
+                <span style={{
+                  display: "inline-block", width: 12, height: 12,
+                  background: COLORS.lightPink, borderRadius: 2,
+                  marginRight: 6, verticalAlign: "middle",
+                }} />Loss
+                <span style={{
+                  display: "inline-block", width: 12, height: 12,
+                  background: COLORS.darkPink, borderRadius: 2,
+                  margin: "0 6px 0 14px", verticalAlign: "middle",
+                }} />Profit
+                <span style={{
+                  display: "inline-block", width: 18, height: 2,
+                  background: COLORS.textDark,
+                  margin: "0 6px 0 14px", verticalAlign: "middle",
+                }} />Break-even ($0)
+              </div>
+            </div>
+
+            <ResponsiveContainer width="100%" height={isNarrow ? 280 : isMobile ? 320 : 380}>
+              <BarChart data={histogramData}
+                margin={{ top: 10, right: 20, left: 10, bottom: 30 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke={COLORS.paleLightPink} />
+                <XAxis
+                  dataKey="mid" type="number"
+                  domain={["dataMin", "dataMax"]}
+                  tickFormatter={(v) => fmtCurrency(v)}
+                  stroke={COLORS.textMuted} tick={{ fontSize: 11 }}
+                  label={{
+                    value: "Profit ($)", position: "insideBottom",
+                    offset: -15, style: { fill: COLORS.textDark, fontSize: 12 },
+                  }}
+                />
+                <YAxis
+                  stroke={COLORS.textMuted} tick={{ fontSize: 11 }}
+                  label={{
+                    value: "Frequency", angle: -90, position: "insideLeft",
+                    style: { fill: COLORS.textDark, fontSize: 12 },
+                  }}
+                />
+                <Tooltip
+                  contentStyle={{
+                    background: "#fff", border: `1px solid ${COLORS.border}`,
+                    borderRadius: 8, fontSize: 12,
+                  }}
+                  formatter={(value) => [value, "Iterations"]}
+                  labelFormatter={(label, payload) => {
+                    if (payload && payload[0]) {
+                      const d = payload[0].payload;
+                      return `${fmtCurrency(d.binStart)} – ${fmtCurrency(d.binEnd)}`;
+                    }
+                    return fmtCurrency(label);
+                  }}
+                />
+                <ReferenceLine
+                  x={0} stroke={COLORS.textDark} strokeWidth={2}
+                  strokeDasharray="6 4"
+                  label={{
+                    value: "Break-even", position: "top",
+                    fill: COLORS.textDark, fontSize: 12, fontWeight: 600,
+                  }}
+                />
+                <Bar dataKey="count" radius={[4, 4, 0, 0]}>
+                  {histogramData.map((entry, i) => (
+                    <Cell key={i} fill={
+                      entry.binEnd <= 0 ? COLORS.lightPink :
+                      entry.binStart >= 0 ? COLORS.darkPink :
+                      COLORS.mediumPink
+                    } />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+
+            <div style={{
+              marginTop: 8, fontSize: 12, color: COLORS.textMuted,
+              textAlign: "center", fontStyle: "italic",
+            }}>
+              Distribution of simulated profit across 1,000 Monte Carlo iterations.
+              Bars left of the dashed line indicate loss scenarios.
+            </div>
+
+            {/* --- Percentile Table --- */}
+            <div style={{ marginTop: 22 }}>
+              <h4 style={{
+                margin: 0, marginBottom: 10, fontSize: 14, color: COLORS.darkPink,
+                borderBottom: `2px solid ${COLORS.lightPink}`, paddingBottom: 6,
+              }}>
+                Profit Percentiles
+              </h4>
+              <div className="pct-table-wrap" style={{
+                border: `1px solid ${COLORS.border}`, borderRadius: 10,
+              }}>
+              <table style={{
+                width: "100%", minWidth: isMobile ? 420 : "auto",
+                borderCollapse: "separate", borderSpacing: 0,
+                fontSize: isMobile ? 12 : 13, color: COLORS.textDark,
+                overflow: "hidden",
+              }}>
+                <thead>
+                  <tr style={{ background: COLORS.paleLightPink }}>
+                    <th style={{
+                      textAlign: "left", padding: "10px 14px",
+                      fontWeight: 700, color: COLORS.darkPink,
+                      borderBottom: `1px solid ${COLORS.border}`,
+                    }}>Percentile</th>
+                    <th style={{
+                      textAlign: "left", padding: "10px 14px",
+                      fontWeight: 700, color: COLORS.darkPink,
+                      borderBottom: `1px solid ${COLORS.border}`,
+                    }}>Interpretation</th>
+                    <th style={{
+                      textAlign: "right", padding: "10px 14px",
+                      fontWeight: 700, color: COLORS.darkPink,
+                      borderBottom: `1px solid ${COLORS.border}`,
+                    }}>Profit</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {percentiles.map((p, i) => (
+                    <tr key={p.label} style={{
+                      background: i % 2 === 0 ? "#fff" : COLORS.paperPink,
+                    }}>
+                      <td style={{
+                        padding: "10px 14px", fontWeight: 700,
+                        color: COLORS.mediumPink,
+                      }}>P{p.label}</td>
+                      <td style={{
+                        padding: "10px 14px", color: COLORS.textMuted,
+                      }}>{p.desc}</td>
+                      <td style={{
+                        padding: "10px 14px", textAlign: "right",
+                        fontWeight: 700,
+                        color: p.value >= 0 ? COLORS.profitGreen : COLORS.lossRed,
+                        fontVariantNumeric: "tabular-nums",
+                      }}>{fmtCurrency(p.value)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              </div>
+              <div style={{
+                marginTop: 8, fontSize: 11, color: COLORS.textMuted,
+                fontStyle: "italic",
+              }}>
+                Read as: "There is an X% chance that profit falls at or below this value."
+              </div>
+            </div>
+          </div>
+
+          {/* --- In-depth interpretation --- */}
+          <div style={{
+            background: COLORS.paperPink,
+            border: `1px solid ${COLORS.border}`,
+            borderRadius: 16, padding: isMobile ? 16 : 20,
+            fontSize: isMobile ? 13 : 13.5,
+            color: COLORS.textDark, lineHeight: 1.65,
+          }}>
+            <h3 style={{
+              margin: 0, marginBottom: 12, fontSize: 16,
+              color: COLORS.darkPink,
+              borderBottom: `2px solid ${COLORS.lightPink}`, paddingBottom: 8,
+            }}>In-Depth Interpretation</h3>
+
+            <p style={{ margin: "0 0 12px 0" }}>
+              <strong style={{ color: COLORS.darkPink }}>Central tendency.</strong>{" "}
+              Across 1,000 simulated scenarios, Karolyn's Platinum Solar Solutions
+              produces an <strong>average profit of {fmtCurrency(stats.mean)}</strong>{" "}
+              with a <strong>median of {fmtCurrency(stats.median)}</strong>. Because
+              the mean and median are{" "}
+              {Math.abs(stats.mean - stats.median) < stats.sd * 0.05
+                ? "very close to one another"
+                : stats.mean > stats.median
+                ? "separated, with the mean above the median"
+                : "separated, with the mean below the median"}
+              , the distribution is{" "}
+              {Math.abs(stats.skewness) < 0.2
+                ? "approximately symmetric"
+                : stats.skewness > 0
+                ? "right-skewed — a few unusually profitable scenarios pull the average up"
+                : "left-skewed — a few unusually poor scenarios pull the average down"}
+              {" "}(skewness = {fmtNumber(stats.skewness, 3)}).
+            </p>
+
+            <p style={{ margin: "0 0 12px 0" }}>
+              <strong style={{ color: COLORS.darkPink }}>Dispersion and risk.</strong>{" "}
+              The <strong>standard deviation of {fmtCurrency(stats.sd)}</strong> tells
+              us how much profit typically swings from one scenario to the next, while
+              the <strong>interquartile range (IQR) of {fmtCurrency(stats.iqr)}</strong>{" "}
+              captures the spread of the middle 50% of outcomes. A wider IQR means
+              even "typical" years can look quite different from one another. Looking
+              at the percentile table, there is a 90% probability that profit lands
+              between <strong>{fmtCurrency(percentiles[0].value)}</strong> (P5,
+              worst-case) and <strong>{fmtCurrency(percentiles[4].value)}</strong>{" "}
+              (P95, best-case) — a working range of about{" "}
+              <strong>{fmtCurrency(percentiles[4].value - percentiles[0].value)}</strong>.
+            </p>
+
+            <p style={{ margin: "0 0 12px 0" }}>
+              <strong style={{ color: COLORS.darkPink }}>Probability of profit.</strong>{" "}
+              Approximately{" "}
+              <strong style={{
+                color: stats.probProfit >= 50 ? COLORS.profitGreen : COLORS.lossRed,
+              }}>{fmtNumber(stats.probProfit, 1)}%</strong>{" "}
+              of simulated scenarios end above the break-even line.
+              {stats.probProfit >= 80
+                ? " This is a strong success rate — the business model appears robust under the current assumptions."
+                : stats.probProfit >= 50
+                ? " The business is more likely to be profitable than not, but the downside risk is non-trivial and warrants planning."
+                : " The downside risk dominates under these assumptions; management should examine pricing, cost structure, or sales volume before committing."}
+              {" "}The remaining{" "}
+              <strong>{fmtNumber(100 - stats.probProfit, 1)}%</strong>{" "}
+              of scenarios produce a loss, with the bottom 5% losing
+              {" "}<strong>{fmtCurrency(percentiles[0].value)}</strong> or worse.
+            </p>
+
+            <p style={{ margin: "0 0 12px 0" }}>
+              <strong style={{ color: COLORS.darkPink }}>Strategic levers.</strong>{" "}
+              Profit in this model is driven by four inputs: number of installations,
+              revenue per installation, variable cost per installation, and fixed
+              overhead. The first two scale with volume and pricing, the third
+              squeezes the per-unit margin, and the fourth must be covered before any
+              profit is realized. Try moving each slider independently and re-running
+              the simulation: small percentage changes in revenue per installation
+              tend to have an outsized effect because they multiply across all{" "}
+              {Math.round(installMean)} installations, while overhead changes shift
+              the entire distribution left or right without changing its shape.
+            </p>
+
+            <p style={{ margin: 0 }}>
+              <strong style={{ color: COLORS.darkPink }}>Caveats.</strong>{" "}
+              This prototype assumes all four inputs are independent and normally
+              distributed. In reality, demand and pricing often correlate (busy
+              seasons may compress prices), costs may be skewed by rare supply
+              shocks, and overhead can be lumpy rather than smooth. A more advanced
+              version of this model would introduce correlations, fat-tailed
+              distributions, and scenario constraints. For now, treat these results
+              as a directional guide rather than a forecast — useful for comparing
+              strategies, less useful for committing to a specific dollar figure.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<MonteCarloDashboard />);
+</script>
+</body>
+</html>
